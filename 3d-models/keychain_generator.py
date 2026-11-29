@@ -19,7 +19,7 @@ import bmesh
 from mathutils import Vector
 
 # ---------------- parameters ----------------
-TOTAL_WIDTH = 60.0      # overall width of the keychain
+TOTAL_WIDTH = float(os.environ.get("KC_WIDTH", 60))  # overall width of the keychain
 BASE_H = 3.0            # magenta base thickness
 LETTER_H = 1.0          # raised white letters
 BORDER = 1.5            # magenta frame around the letters
@@ -27,6 +27,8 @@ HOLE_D = 4.2            # key-ring hole
 HOLE_WALL = 2.5         # material around the hole
 CLOSE_R = 0.8           # tiny closing: only rounds the notches where outlines meet
 LETTER_GAP = 0.8        # max gap between neighbouring letters (outlines overlap -> one piece)
+HEART_GAP = 1.8         # breathing room around a ♥ (still < 2*BORDER so the base stays joined)
+HEART_SIZE = 0.80       # heart height relative to letter height
 MIN_HOLE_AREA = 6.0     # inner openings smaller than this (mm²) are filled
 MIN_HE_GAP = 1.0        # minimum gap between the ה leg and its roof (mm)
 
@@ -76,10 +78,37 @@ buf.direction = "rtl"; buf.script = "Hebr"; buf.language = "he"
 hb.shape(font, buf, {"kern": True, "liga": True})
 tt = TTFont(font_path); gs = tt.getGlyphSet(); order = tt.getGlyphOrder()
 
+def heart(cx, cy, h):
+    """Classic heart: square rotated 45° + two circles, total height h, centred at (cx, cy)."""
+    from shapely import affinity
+    a = 1.0
+    sq = affinity.rotate(box(-a / 2, -a / 2, a / 2, a / 2), 45, origin=(0, 0))
+    r = a / 2; d = a / (2 * math.sqrt(2))
+    hp = unary_union([sq, Point(-d, d).buffer(r, 64), Point(d, d).buffer(r, 64)])
+    b = hp.bounds; k = h / (b[3] - b[1])
+    hp = affinity.scale(hp, k, k, origin=(0, 0))
+    b = hp.bounds
+    return affinity.translate(hp, cx - (b[0] + b[2]) / 2, cy - (b[1] + b[3]) / 2)
+
+HEARTS = "♥❤♡"
+ref = tt.getBestCmap()
+_rb = [glyph_shape(gs, ref[ord(c)], 0, 0).bounds for c in name if c not in HEARTS and not c.isspace() and ord(c) in ref]
+let_bottom, let_top = min(b[1] for b in _rb), max(b[3] for b in _rb)
+# x-height-ish band of Hebrew letters (ignore ל ascender): use median top
+tops = sorted(b[3] for b in _rb); body_top = tops[len(tops) // 2]
+body_h = body_top - max(0, let_bottom)
+
 glyphs, x = [], 0
 for info, pos in zip(buf.glyph_infos, buf.glyph_positions):
+    ch = name[info.cluster]
+    if ch in HEARTS:
+        hh = body_h * HEART_SIZE; w = hh * 1.1
+        shp = heart(x + w / 2 + 40, body_h / 2, hh); x += w + 80
+        glyphs.append(("♥", shp)); continue
     shp = glyph_shape(gs, order[info.codepoint], x + pos.x_offset, pos.y_offset)
-    glyphs.append((name[info.cluster], shp)); x += pos.x_advance
+    x += pos.x_advance
+    if shp.is_empty: continue            # spaces
+    glyphs.append((ch, shp))
 
 # ---------------- scale to final width ----------------
 def layout(scale):
@@ -105,10 +134,11 @@ def build(scale):
     tight = [fixed[0]]
     for ch, g in fixed[1:]:
         prev = unary_union([t for _, t in tight])
-        for _ in range(4):
+        gap = HEART_GAP if "♥" in (ch, tight[-1][0]) else LETTER_GAP
+        for _ in range(6):
             d = prev.distance(g)
-            if d <= LETTER_GAP + 0.01: break
-            g = affinity.translate(g, -(d - LETTER_GAP))
+            if d <= gap + 0.01: break
+            g = affinity.translate(g, -(d - gap))
         tight.append((ch, g))
     fixed = tight
     letters = unary_union([g for _, g in fixed])
@@ -219,7 +249,7 @@ def mesh_xml(ob, oid):
 model = ('<?xml version="1.0" encoding="UTF-8"?>'
          '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
          '<resources>' + mesh_xml(base_ob, 1) + mesh_xml(let_ob, 2) +
-         f'<object id="3" name="keychain_{name}" type="model"><components><component objectid="1"/><component objectid="2"/></components></object>'
+         f'<object id="3" name="keychain_{os.path.basename(os.path.normpath(out_dir))}" type="model"><components><component objectid="1"/><component objectid="2"/></components></object>'
          '</resources><build><item objectid="3"/></build></model>')
 with zipfile.ZipFile(os.path.join(out_dir, "keychain.3mf"), "w", zipfile.ZIP_DEFLATED) as z:
     z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>')
@@ -233,7 +263,7 @@ sc.display.shading.show_cavity = True
 sc.render.resolution_x, sc.render.resolution_y = 1200, 800
 center = Vector((bw / 2, bh / 2, 2))
 cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); sc.collection.objects.link(cam); sc.camera = cam
-for tag, loc, lens in [("preview_top", (bw / 2, bh / 2, 120), 60), ("preview_3d", (bw / 2, -80, 75), 50)]:
+for tag, loc, lens in [("preview_top", (bw / 2, bh / 2, max(120, bw * 2.0)), 60), ("preview_3d", (bw / 2, -max(80, bw * 1.35), max(75, bw * 1.25)), 50)]:
     cam.location = loc; cam.data.lens = lens
     cam.rotation_euler = (center - Vector(loc)).to_track_quat('-Z', 'Y').to_euler()
     sc.render.filepath = os.path.join(out_dir, tag + ".png"); bpy.ops.render.render(write_still=True)
